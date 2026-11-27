@@ -11,6 +11,7 @@ from app.config import setting
 
 
 RECALL_K, TOP_K, RRF_K = 5, 3, 60
+CANDIDATE_LIMIT = RECALL_K * 2
 
 
 @dataclass
@@ -88,7 +89,7 @@ def fuse_rrf(rankings, top_k=TOP_K, rrf_k=RRF_K):
 
 
 class RankedRetriever:
-    def __init__(self, base, client=None, enabled=False, max_candidates=10,
+    def __init__(self, base, client=None, enabled=False, max_candidates=CANDIDATE_LIMIT,
                  simulated=False, config_note=None):
         if type(max_candidates) is not int or max_candidates < 1:
             raise ValueError("max_candidates 必须为正整数。")
@@ -96,10 +97,15 @@ class RankedRetriever:
         self.max_candidates, self.simulated = max_candidates, simulated
         self.config_note = config_note
 
-    def search(self, question, top_k=3):
+    def search(self, question, top_k=TOP_K, *, candidates=None):
+        """已有召回结果时直接复用，以便在同一候选池对比排序。"""
         if type(top_k) is not int or not 1 <= top_k <= self.max_candidates:
             raise ValueError("top_k 必须在候选上限内。")
-        result = self.base.search(question, top_k=self.max_candidates)
+        result = candidates
+        if result is None:
+            result = self.base.search(question, top_k=self.max_candidates)
+        elif len(result.hits) > self.max_candidates:
+            raise ValueError("候选数量超过配置上限。")
         if not result.hits:
             raise ValueError("召回为空，不能重排。")
         baseline = replace(result, hits=list(result.hits[:top_k]))
@@ -139,7 +145,7 @@ class ApiRetriever:
             raise ValueError("索引模型与当前问题嵌入模型不一致。")
         self.store, self.rows, self.embeddings, self.mode = store, rows, embeddings, mode
 
-    def search(self, question, top_k=3):
+    def search(self, question, top_k=TOP_K):
         if not question.strip() or type(top_k) is not int or top_k < 1:
             raise ValueError("检索问题与候选上限不合法。")
         chunks = [to_document(row) for row in self.rows]
@@ -147,7 +153,7 @@ class ApiRetriever:
             raise ValueError("当前没有可检索文档。")
         by_key = {doc_key(doc): doc for doc in chunks}
         encoded = encode_vector(self.embeddings.embed_query(question))
-        vector = self.store.vector_hits(encoded, self.embeddings.model, limit=5)
+        vector = self.store.vector_hits(encoded, self.embeddings.model, limit=RECALL_K)
         if not vector:
             raise ValueError("已登记文档没有可用向量。")
         for score, doc in vector:
@@ -158,13 +164,13 @@ class ApiRetriever:
         bm25, notes = [], []
         if self.mode == "hybrid":
             try:
-                bm25 = search_bm25(question, chunks, build_bm25(chunks), limit=5)
+                bm25 = search_bm25(question, chunks, build_bm25(chunks), limit=RECALL_K)
                 if not bm25:
                     notes.append("bm25_no_positive_hits")
             except Exception as exc:
                 notes.append(f"bm25_failed:{type(exc).__name__}")
         actual = "hybrid" if bm25 else "vector"
-        hits = fuse_rrf([vector, bm25], top_k=10) if bm25 else vector
+        hits = fuse_rrf([vector, bm25], top_k=CANDIDATE_LIMIT) if bm25 else vector
         snapshot = [(str(row["document_id"]), row["chunk_id"], row["content"])
                     for row in self.rows]
         digest = hashlib.sha256(json.dumps(snapshot, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -201,18 +207,26 @@ def retrieve_text(question: str) -> str:
         return json.dumps({"candidates": [], "retrieval": {"actual_mode": "empty",
             "rerank_status": "not_run", "notes": ["empty_knowledge_base"]}}, ensure_ascii=False)
     base = ApiRetriever(store, rows, get_embeddings(), mode)
-    result = ranked(base, rerank_mode).search(question, top_k=3)
+    result = ranked(base, rerank_mode).search(question, top_k=TOP_K)
     print("API检索请求/实际：", result.requested_mode, result.actual_mode)
     print("重排/分数/说明：", result.rerank_status, result.score_kind, result.notes)
     print("候选总数/快照指纹：", result.candidate_count, result.digest)
+    payload = retrieval_payload(result)
+    for rank, candidate in enumerate(payload["candidates"], 1):
+        print(f"[E{rank}] 分数={candidate['score']:.6f}，文件={candidate['filename']}，"
+              f"文档={candidate['document_id']}，块={candidate['chunk_id']}")
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+
+
+def retrieval_payload(result):
+    """将候选与其来源一起交给证据校验和页面。"""
     candidates = []
-    for rank, (score, doc) in enumerate(result.hits, 1):
+    for score, doc in result.hits:
         m = doc.metadata
-        print(f"[E{rank}] 分数={score:.6f}，文件={m['filename']}，文档={m['document_id']}，块={m['chunk_id']}")
         candidates.append({"source_id": f"{m['document_id']}:{m['chunk_id']}",
             "filename": m["filename"], "document_id": m["document_id"],
             "chunk_id": m["chunk_id"], "content": doc.page_content, "score": score})
-    return json.dumps({"candidates": candidates, "retrieval": {
+    return {"candidates": candidates, "retrieval": {
         "requested_mode": result.requested_mode, "actual_mode": result.actual_mode,
         "rerank_status": result.rerank_status, "score_kind": result.score_kind,
-        "notes": result.notes, "digest": result.digest}}, ensure_ascii=False, allow_nan=False)
+        "notes": result.notes, "digest": result.digest}}
